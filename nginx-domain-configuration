@@ -1,0 +1,43 @@
+sudo nano /etc/nginx/sites-available/frontend.conf
+
+server {
+    listen 80;
+    server_name sonu.in www.sonu.in;
+
+    location / {
+        proxy_pass http://127.0.0.1:5000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+}
+
+
+sudo nano /etc/nginx/sites-available/backend.conf
+
+server {
+    listen 80;
+    server_name api.sonu.in;
+
+    root /var/www/public;
+
+    index index.php;
+
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    location ~ \.php$ {
+        fastcgi_pass 127.0.0.1:9001;
+        fastcgi_index index.php;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    }
+}
+
+sudo ln -s /etc/nginx/sites-available/frontend.conf /etc/nginx/sites-enabled/
+sudo ln -s /etc/nginx/sites-available/backend.conf /etc/nginx/sites-enabled/
+
+
+sudo nginx -t
+sudo systemctl restart nginx
+

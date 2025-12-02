@@ -1,0 +1,192 @@
+pipeline {
+    agent any
+    tools {
+        jdk 'jdk17'
+        nodejs 'node25'
+    }
+    environment{
+        SCANNER_HOME = tool 'sonar-scanner'
+        DOCKER_REGISTRY = 'didin8080'
+        IMAGE_FRONT_NAME = "frontend"
+        IMAGE_FULL_FRONT_NAME = "didin8080/frontend"
+        IMAGE_BACK_NAME = "backend"
+        IMAGE_FULL_BACK_NAME = "didin8080/backend"
+    }
+    stages {
+        stage('Clean Workspace') {
+            steps {
+                cleanWs()
+            }
+        }
+        stage('Checkout from GitHub') {
+            steps {
+                git branch: 'main', url: 'https://github.com/didin2003/laravel-react.git'
+                script {
+                    def hash = sh(script: "git rev-parse --short HEAD", returnStdout: true).trim()
+                    def timestamp = new Date().format('yyyyMMddHHmmss')
+                    env.COMMIT_HASH = hash
+                    env.IMAGE_VERSION = "${hash}-${timestamp}"
+                    env.ZIP_NAME = sh(script: "date +%F", returnStdout: true).trim()
+                    env.ZIP_TIME = sh(script: "TZ=Asia/Kolkata date +%F-%H%M%S", returnStdout: true).trim()
+                }
+            }
+       }
+        stage('Sonarqube Analysis') {
+            steps {
+               withSonarQubeEnv('sonar-server') {
+                   sh """
+                        $SCANNER_HOME/bin/sonar-scanner \
+                        -Dsonar.projectKey=laravel-react \
+                        -Dsonar.sources=. \
+                        -Dsonar.host.url=http://50.19.128.109:9000 \
+                       """
+                }
+            }
+        }
+        stage('Code Quality gate') {
+            steps {
+                waitForQualityGate abortPipeline: false, credentialsId: 'sonar-token' 
+            }
+        }
+        stage('Install Dependencies for frontend ') {
+            steps {
+                sh """
+                    cd react-frontend
+                    npm install
+                   """
+            }
+        }
+        stage('Trivy Filesystem Scan for frontend') {
+            steps {
+                script {
+                    catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                        def template = fileExists('html.tpl') ? '@html.tpl' : 'table'
+                        sh """
+                            mkdir -p ${TRIVY_CACHE_DIR}
+                            trivy fs --scanners vuln,misconfig --cache-dir ${TRIVY_CACHE_DIR} \
+                                --format template --template ${template} -o trivy-fs-report.html . || echo "Trivy FS scan completed with findings"
+                        """
+                        archiveArtifacts artifacts: 'trivy-fs-report.html'
+                        def fsReport = readFile('trivy-fs-report.html')
+                        env.FS_SCAN_CRITICAL = fsReport.contains('CRITICAL') ? 'Yes' : 'No'
+                        if (env.FS_SCAN_CRITICAL == 'Yes') {
+                            error("Critical vulnerabilities found in filesystem scan")
+                        }
+                    }
+                }
+            }
+        }
+        stage('Build docker image for frontend') {
+            steps {
+                sh """
+                    cd react-frontend
+                    git pull origin main
+                    docker system prune -a -f
+                    docker build -t ${IMAGE_FULL_FRONT_NAME}:${IMAGE_VERSION} .
+                    docker tag ${IMAGE_FULL_FRONT_NAME}:${IMAGE_VERSION} ${IMAGE_FULL_FRONT_NAME}:latest
+                    """
+            }
+        }
+        stage('Push to dockerhub for frontend') {
+            steps {
+                withDockerRegistry([credentialsId: 'docker', url: 'https://index.docker.io/v1/']) {
+                    sh """
+                        docker push ${IMAGE_FULL_FRONT_NAME}:${IMAGE_VERSION} || true
+                        docker push ${IMAGE_FULL_FRONT_NAME}:latest
+                      """
+                }
+            }
+        }
+        stage('Install Dependencies for backend') {
+            steps {
+                sh """
+                     cd laravel-backend
+                     composer dump-autoload
+                     php artisan config:clear
+                     php artisan route:clear
+                     composer install --no-interaction --optimize-autoloader
+                     php artisan package:discover --ansi
+                   """
+            }
+        }
+        stage('Trivy Filesystem Scan for backend') {
+            steps {
+                script {
+                    catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                        def template = fileExists('html.tpl') ? '@html.tpl' : 'table'
+                        sh """
+                            mkdir -p ${TRIVY_CACHE_DIR}
+                            trivy fs --scanners vuln,misconfig --cache-dir ${TRIVY_CACHE_DIR} \
+                                --format template --template ${template} -o trivy-fs-report.html . || echo "Trivy FS scan completed with findings"
+                        """
+                        archiveArtifacts artifacts: 'trivy-fs-report.html'
+                        def fsReport = readFile('trivy-fs-report.html')
+                        env.FS_SCAN_CRITICAL = fsReport.contains('CRITICAL') ? 'Yes' : 'No'
+                        if (env.FS_SCAN_CRITICAL == 'Yes') {
+                            error("Critical vulnerabilities found in filesystem scan")
+                        }
+                    }
+                }
+            }
+        }
+        stage('Build docker image for backend') {
+            steps {
+                sh """
+                    cd laravel-backend
+                    git pull origin main
+                    docker system prune -a -f
+                    docker build -t ${IMAGE_FULL_BACK_NAME}:${IMAGE_VERSION} .
+                    docker tag ${IMAGE_FULL_BACK_NAME}:${IMAGE_VERSION} ${IMAGE_FULL_BACK_NAME}:latest
+                    """
+            }
+        }
+        stage('Push to dockerhub for backend') {
+            steps {
+                withDockerRegistry([credentialsId: 'docker', url: 'https://index.docker.io/v1/']) {
+                    sh """
+                         docker push ${IMAGE_FULL_BACK_NAME}:${IMAGE_VERSION} || true
+                         docker push ${IMAGE_FULL_BACK_NAME}:latest
+                       """
+                }
+            }
+        }
+        stage('Deploy to docker container') {
+            steps {
+                sh """
+                    docker pull ${IMAGE_FULL_FRONT_NAME}:latest
+                    docker stop react-frontend || true
+                    docker rm react-frontend || true
+                    docker run -d --name react-frontend -v /var/www/.env.production:/var/www/.env.production -p 5000:5000 --restart unless-stopped ${IMAGE_FULL_FRONT_NAME}:latest
+                    docker pull ${IMAGE_FULL_BACK_NAME}:latest
+                    docker stop laravel-backend || true
+                    docker rm laravel-backend || true
+                    docker run -d --name laravel-backend  -v /var/www/.env:/var/www/.env -p 9001:9000 --restart unless-stopped ${IMAGE_FULL_BACK_NAME}:latest
+                  """
+            }
+        }
+    }
+    post {
+    always {
+        emailext attachLog: true,
+            subject: "'${currentBuild.result}'",
+            body: """
+                <html>
+                <body>
+                    <div style="background-color: #FFA07A; padding: 10px; margin-bottom: 10px;">
+                        <p style="color: white; font-weight: bold;">Project: ${env.JOB_NAME}</p>
+                    </div>
+                    <div style="background-color: #90EE90; padding: 10px; margin-bottom: 10px;">
+                        <p style="color: white; font-weight: bold;">Build Number: ${env.BUILD_NUMBER}</p>
+                    </div>
+                    <div style="background-color: #87CEEB; padding: 10px; margin-bottom: 10px;">
+                        <p style="color: white; font-weight: bold;">URL: ${env.BUILD_URL}</p>
+                    </div>
+                </body>
+                </html>
+            """,
+            to: 'didinpg8080@gmail.com',
+            mimeType: 'text/html',
+            attachmentsPattern: 'trivy.txt'
+        }
+    }
+}
